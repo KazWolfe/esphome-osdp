@@ -1,0 +1,4 @@
+[submodule "components/osdp/libosdp"]
+	path = components/osdp/libosdp
+	url = https://github.com/osdp-dev/libosdp.git
+	branch = trs_dev

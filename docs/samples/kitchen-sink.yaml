@@ -1,0 +1,270 @@
+esphome:
+  name: osdp-reader
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+external_components:
+  # docs/samples/ is two levels below the repo root -- ../../components,
+  # not ./components (that path only resolves when the YAML lives at the
+  # repo root, e.g. garage-keypad.yaml).
+  - source: ../../components
+
+logger:
+
+uart:
+  id: rs485_uart
+  tx_pin: GPIO17
+  rx_pin: GPIO18
+  baud_rate: 9600
+  flow_control_pin: GPIO21   # RS-485 DE; enables hardware half-duplex mode
+
+binary_sensor:
+  - platform: osdp
+    osdp_id: kitchen_sink_reader
+    type: online
+    name: "Kitchen Sink Reader Online"
+  - platform: osdp
+    osdp_id: kitchen_sink_reader
+    type: secure_channel
+    name: "Kitchen Sink Secure Channel"
+  - platform: osdp
+    osdp_id: kitchen_sink_reader
+    type: tamper
+    name: "Kitchen Sink Tamper"
+  - platform: osdp
+    osdp_id: kitchen_sink_reader
+    type: power
+    name: "Kitchen Sink Power Fault"
+
+switch:
+  - platform: gpio
+    id: faucet
+    name: "Kitchen Sink Faucet"
+    pin: GPIO19
+
+text_sensor:
+  - platform: osdp
+    osdp_id: kitchen_sink_reader
+    type: firmware_version
+    name: "Kitchen Sink Firmware"
+  - platform: osdp
+    osdp_id: kitchen_sink_reader
+    type: serial_number
+    name: "Kitchen Sink Serial"
+  - platform: osdp
+    osdp_id: kitchen_sink_reader
+    type: vendor_code
+    name: "Kitchen Sink Vendor"
+
+osdp:
+  uart_id: rs485_uart
+  readers:
+    - id: kitchen_sink_reader
+      address: 0
+      
+      # Secure channel (optional):
+      secure_channel:
+        key: !secret osdp_scbk   # 16 bytes / 32 hex chars
+        install_mode: false      # Optional; allows provisoning the key via SCBK-D. Default false.
+        enforce: true            # Optional; forces a secure channel. Default false. May not be set with install_mode: true.
+
+      # Latch the tamper flag until explicitly cleared (osdp.clear_tamper).
+      tamper:
+        # Possible behaviors: 
+        #  none: No special tamper behavior - will be cleared automatically. Default.
+        #  latch: Lock the tamper flag until explicitly cleared by osdp.clear_tamper.
+        #  lockout: Latch and disable the reader until the alert is cleared. 
+        behavior: latch
+        on_tamper:
+          - logger.log: "Kitchen Sink reader tampered!"
+
+      # Fires on a keypress event. Since keypress behavior is somewhat complex and very application-specific,
+      # we'll leave it to the user to decide how they want this to work.
+      on_keypress:
+        - logger.log:
+            format: "Keypress: 0x%02X"
+            args: ["x"]
+
+      # Fires when a standard card read (OSDP_RAW) happens.
+      on_simple_card:
+        # Fires on every card read.
+        on_read:
+          - logger.log:
+              format: "Card: format=%u bits=%u first_byte=0x%02X"
+              args: ["format", "bits", "data.empty() ? 0 : data[0]"]
+          - osdp.set_led:      # exercises set_led inside the card trigger context
+              id: kitchen_sink_reader
+              on_color: amber
+              on_count: 2
+              off_count: 2
+
+        # Standalone mode: allow specific cards via their data. Matches based on raw hex.
+        cards:
+          - "0000000000000000":
+              on_read:
+                - logger.log: "Known card tapped"
+
+        # Fired after a card is authorized in standalone mode.
+        # Called *after* the on_read callback for the specific card, if any.
+        on_success:
+          - logger.log: "Card authorized"
+          - switch.turn_on: faucet   # example: run the faucet on authentication
+
+        # Fired when a card is read but not authorized in standalone mode.
+        on_failure:
+          - logger.log:
+              format: "Card not authorized"
+              level: WARN
+      
+      # Special case for PIV applets. When enabled, the reader will swap between
+      # transparent and standard mode to attempt to read a PIV or FIDO credential.
+      piv_configuration:
+        # Global configuration for validation options
+        validation_options:
+          # Controls whether temporal validity of the certificate is checked.
+          # Default true. Requires a time source to be present.
+          skip_temporal: true
+
+          # Controls whether the certificate is checked for revocation via CRL or OCSP.
+          # Default false. Only validated for CA-issued certificates. Requires a network connection.
+          skip_revocation: true
+
+          # Require one or more of the following EKUs to be present on a certificate.
+          # Only validated for CA-issued certificates.  
+          required_ekus:
+            - "2.16.840.1.101.3.6.8"    # cardAuth
+
+        # The certificate slot to read from the PIV applet. Defaults to 9E (PIV Authentication). 
+        # See NIST SP 800-73-4 for details. *ONLY PERMITS 9E.*
+        certificate_slot: 9E
+
+        # Fires when a PIV credential is detected (AID SELECT succeeds), prior to any checks.
+        # Useful for displaying a message or flashing a LED.
+        on_detect:
+          - osdp.set_led:
+              id: kitchen_sink_reader
+              on_color: blue
+              on_count: 0               # steady on
+
+        # Fires whenever a PIV credential is read and a signature validated. Can be used
+        # to log the certificate data, or pass the request on to an external service.
+        # Runs before standalone mode checks, if present.
+        on_read:
+          - lambda: |-
+              char subject[160];
+              mbedtls_x509_dn_gets(subject, sizeof(subject), &cert->subject);
+              ESP_LOGI("piv", "PIV verified, subject: %s", subject);
+
+        # Standalone mode: allow specific certificates via pinned certificate hash.
+        authorized_certs:
+          - "0000000000000000000000000000000000000000000000000000000000000000":
+              # Called when this specific certificate is matched and authorized. Optional.
+              on_success:
+                - logger.log: "Pinned PIV cert matched"
+        
+        # ... or allow any certificate issued by a specific CA via a specific key.
+        authorized_cas:
+          # Subject Public Key Info value of the CA certificate. MUST be present in the certificate's
+          # authorityKeyIdentifier field.
+          - "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0":
+              # Raw certificate, PEM format.
+              certificate_pem: |
+                -----BEGIN CERTIFICATE-----
+                MIIBvzCCAWWgAwIBAgIUPfHRjhEOwuUvJc0MGZ4/0J7Ill8wCgYIKoZIzj0EAwIw
+                NTEhMB8GA1UEAwwYS2l0Y2hlbiBTaW5rIFNhbXBsZSBDZXJ0MRAwDgYDVQQKDAdl
+                eGFtcGxlMB4XDTI2MDcxNjIyMjQxM1oXDTM2MDcxMzIyMjQxM1owNTEhMB8GA1UE
+                AwwYS2l0Y2hlbiBTaW5rIFNhbXBsZSBDZXJ0MRAwDgYDVQQKDAdleGFtcGxlMFkw
+                EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOxq23LvJXvXY8hv2782upfsnMI3DV9G/
+                A/h7LKVUP6EVz0R6RIBbHI2IH/JGkVCMipEgNq+KLFIu9HJbolN396NTMFEwHQYD
+                VR0OBBYEFIIF+oiNlQGZhH0xecldMuy7w8NhMB8GA1UdIwQYMBaAFIIF+oiNlQGZ
+                hH0xecldMuy7w8NhMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIh
+                ANvch1ZsE2sOfS2WEUbN3z63QKY1mFTjNFACBfwQMfqpAiAJgPD50PIUoTzJkzCT
+                hMU7WvA3FYm06Aq5NZDAYBsVpQ==
+                -----END CERTIFICATE-----
+
+              # Called when this specific certificate is matched and authorized. Optional.
+              on_success:
+                - osdp.beep:
+                    id: kitchen_sink_reader
+                    on_count: 1
+                    off_count: 0
+                    rep_count: 1
+
+        # Standalone mode: fires after a certificate is validated and is considered authorized.
+        # Called *after* the on_read callback for the specific certificate or CA, if any.
+        on_success:
+          - logger.log: "PIV authorized"
+
+        # Fires when a failure occurs during PIV validation: a challenge was failed or the certificate
+        # was not considered authorized in standalone mode.
+        on_failure:
+          - logger.log:
+              format: "PIV not authorized"
+              level: WARN
+
+      # Special case for FIDO applets. Like PIV mode above, this will enable transparent mode.
+      # Only works with resident keys. 
+      fido_configuration:
+        # The Relying Party of any FIDO credential, used for RP query.
+        relying_party: "access.example"
+
+        # Fires when a FIDO credential is detected (AID SELECT succeeds), prior to any checks.
+        # Useful for displaying a message or flashing a LED.
+        on_detect: [ ]
+
+        # Fires upon successfully reading a FIDO credential and receiving a challenge.
+        # Can be used to log the credential ID, or pass the request on to an external service.
+        # Runs before standalone mode checks, if present.
+        on_read:
+          - lambda: |-
+              ESP_LOGI("fido", "FIDO credential: %s",
+                       format_hex(assertion->credential_id).c_str());
+
+        # Standalone mode: allow specific FIDO handles to be validaed via pinned public key.
+        handles:
+          # The handle of the FIDO credential, as returned in the assertion.credential_id field.
+          - "0102030405060708":
+              public_key: |
+                -----BEGIN PUBLIC KEY-----
+                MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYT5x7YgzVqZn/hwlQtY3ErKirAIb
+                +VjNbnkD2a3iu/kuE6JfyhpiyqtNYxaQgiRkFZIcaHkw58AJmu5tXVxflw==
+                -----END PUBLIC KEY-----
+
+              # Called when this specific FIDO handle is matched and authorized. Optional.
+              on_success:
+                - logger.log: "Known security key tapped"
+
+        # Standalone mode: fires after a FIDO credential is validated and is considered authorized.
+        # Called *after* the on_read callback for the specific handle, if any.
+        on_success:
+          - logger.log: "FIDO verified"
+
+        # Fires when a failure occurs during FIDO validation. No credential was found, the credential
+        # was removed, or standalone mode did not authorize the credential.
+        on_failure:
+          - logger.log:
+              format: "FIDO verification failed"
+              level: WARN
+
+# Example: flash the LED green when a key is pressed
+# (wire this into an automation as you see fit)
+#
+# - osdp.set_led:
+#     id: kitchen_sink_reader
+#     led_number: 0
+#     on_color: green
+#     off_color: none
+#     on_count: 1      # 100ms — set on_count=0 for steady-on
+#     off_count: 0
+#
+# - osdp.beep:
+#     id: kitchen_sink_reader
+#     on_count: 2      # 200ms
+#     off_count: 2     # 200ms
+#     rep_count: 1
+#
+# - osdp.clear_tamper:
+#     id: kitchen_sink_reader

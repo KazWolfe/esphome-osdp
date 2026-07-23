@@ -1,0 +1,260 @@
+# -----------------------------------------------------------------------------
+# OSDP keypad -> PIN entry -> open one of two garage doors via Home Assistant.
+#
+# Behaviour:
+#   * Idle          -> solid BLUE LED.
+#   * Key pressed   -> appended to keypad_buffer; 5s entry timer restarts.
+#   * Known code    -> its own action, the instant the buffer matches (no '#').
+#                        owner_pin -> open bay 2
+#                        guest_pin -> open bay 1
+#   * Bare '#'      -> close BOTH doors.
+#   * '*' or a '#'  -> discard the buffer (silent).
+#   * Wrong entry   -> NOTHING (no LED/beep/bus traffic; looks like idle).
+#   * 5s w/o a key  -> silently discard the buffer.
+#
+# The osdp: block is a clean transport; keypad_handle_key only captures
+# keystrokes into keypad_buffer, and ALL meaning (matching, '#', '*', overflow)
+# is interpreted declaratively in the keypad_buffer on_value handler.
+#
+# Reader: HID multiCLASS SE (OSDP, PD address 2).
+# Wiring: UART TX=GPIO17, RX=GPIO18, RS-485 DE=GPIO21.
+# -----------------------------------------------------------------------------
+
+substitutions:
+  bay1_ha_cover: cover.garage_door_1    # real HA cover entities
+  bay2_ha_cover: cover.garage_door_2
+
+esphome:
+  name: garage-osdp
+  devices:
+    - id: bay_2_reader
+      name: "Bay 2 Reader"
+  on_boot:
+    priority: -100
+    then:
+      - script.execute: show_idle
+
+esp32:
+  variant: ESP32S3
+  framework:
+    type: esp-idf
+
+external_components:
+  - source: components
+
+logger:
+
+# Required for homeassistant.action calls. Enable "Allow the device to perform
+# Home Assistant actions" in the ESPHome integration's device settings.
+api:
+  encryption:
+    key: "0102030405060708090a0b0c0d0e0f"  # dummy — generate your own
+
+ota:
+  platform: esphome
+  password: "dummy_ota_password"
+
+wifi:
+  ssid: "MyWiFiNetwork"
+  password: "dummy_wifi_password"
+
+uart:
+  id: rs485_uart
+  tx_pin: GPIO17
+  rx_pin: GPIO18
+  baud_rate: 38400
+  flow_control_pin: GPIO21   # RS-485 DE; enables hardware half-duplex mode
+
+text_sensor:
+  - platform: template
+    id: keypad_buffer
+    internal: true
+    on_value:
+      # Keep the 5s idle timer alive while an entry is in progress. Co-located
+      # with the buffer so keypad_handle_key doesn't need to know about it.
+      - if:
+          condition:
+            lambda: 'return !x.empty();'
+          then:
+            - script.execute: entry_timeout
+      - if:
+          condition:
+            lambda: 'return x == "12345";'
+          then:
+            - lambda: 'id(keypad_buffer).publish_state("");'
+            - script.execute: pin_2_success
+      - if:
+          condition:
+            lambda: 'return x == "6789";'
+          then:
+            - lambda: 'id(keypad_buffer).publish_state("");'
+            - script.execute: pin_1_success
+      - if:
+          condition:
+            lambda: 'return x == "#";'          # bare '#' closes both doors
+          then:
+            - lambda: 'id(keypad_buffer).publish_state("");'
+            - script.execute: close_garage
+      - if:
+          # Any terminator ('#'/'*') or overflow that didn't match -> discard.
+          condition:
+            lambda: |-
+              return !x.empty() && (x.size() > 10 || x.back() == '#' || x.back() == '*');
+          then:
+            - lambda: 'id(keypad_buffer).publish_state("");'
+
+  # Live cover states from HA ("open"/"closed"/...), used to gate the '#' close.
+  - platform: homeassistant
+    id: bay1_state
+    entity_id: ${bay1_ha_cover}
+  - platform: homeassistant
+    id: bay2_state
+    entity_id: ${bay2_ha_cover}
+
+osdp:
+  uart_id: rs485_uart
+  readers:
+    - id: garage_bay_2_reader
+      address: 2
+      subdevice_id: bay_2_reader
+      scan_interval: 75ms
+
+      secure_channel:
+        key: "000102030405060708090a0b0c0d0e0f"
+        install_mode: true
+
+      tamper:
+        behavior: lockout
+        on_tamper:
+          - logger.log:
+              format: "Garage reader tampered and disabled!!"
+              level: WARN
+
+      on_keypress:
+        # OSDP-layer translation (reader bytes -> buffer characters)
+        - lambda: |-
+            uint8_t k = x;
+            char c;
+            if (k >= '0' && k <= '9') c = (char) k;
+            else if (k == '#' || k == 0x0D) c = '#';
+            else if (k == '*' || k == 0x7F) c = '*';
+            else return;                          // ignore anything else
+            id(keypad_buffer).publish_state(id(keypad_buffer).state + c);
+
+      on_simple_card:
+        on_read:
+          - lambda: |-
+              ESP_LOGI("card", "Card read: %s (%u bits, fmt %u)",
+                       format_hex_pretty(data).c_str(), bits, format);
+
+      fido_configuration:
+        relying_party: "pacs://example.com/garage"
+        handles:
+          - "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627":
+              public_key: |
+                -----BEGIN PUBLIC KEY-----
+                MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcFqvA/WxSZcgy34g2W5oESET3bNw
+                Z/4Luovn7cUPlMdDG3AvJ47ox0q+BrO8EJnh07OYB+aSCUXi+kdqn9gX1A==
+                -----END PUBLIC KEY-----
+              on_read:
+                - script.execute: pin_2_success
+
+
+binary_sensor:
+  - platform: osdp
+    osdp_id: garage_bay_2_reader
+    type: online
+    name: "Online"
+    device_id: bay_2_reader
+  - platform: osdp
+    osdp_id: garage_bay_2_reader
+    type: secure_channel
+    name: "Secure Channel"
+    device_id: bay_2_reader
+  - platform: osdp
+    osdp_id: garage_bay_2_reader
+    type: tamper
+    name: "Tamper"
+    device_id: bay_2_reader
+  - platform: osdp
+    osdp_id: garage_bay_2_reader
+    type: power
+    name: "Power Fault"
+    device_id: bay_2_reader
+
+text_sensor:
+  - platform: osdp
+    osdp_id: garage_bay_2_reader
+    type: firmware_version
+    name: "Firmware"
+    device_id: bay_2_reader
+  - platform: osdp
+    osdp_id: garage_bay_2_reader
+    type: serial_number
+    name: "Serial Number"
+    device_id: bay_2_reader
+
+script:
+  # Idle indication: solid blue.
+  - id: show_idle
+    then:
+      - osdp.set_led:
+          id: garage_bay_2_reader
+          on_color: blue
+          off_color: none
+          on_count: 10       # steady
+          off_count: 0
+
+  # Shared success flash: blink green.
+  - id: reader_show_success
+    then:
+      - osdp.set_led:
+          id: garage_bay_2_reader
+          on_color: green
+          off_color: none
+          on_count: 3
+          off_count: 3
+
+  - id: entry_timeout
+    mode: restart
+    then:
+      - delay: 5s
+      - lambda: 'id(keypad_buffer).publish_state("");'
+
+  - id: pin_2_success
+    then:
+      - script.execute: reader_show_success
+      - homeassistant.action:
+          action: cover.open_cover
+          data:
+            entity_id: ${bay2_ha_cover}
+      - delay: 3s
+      - script.execute: show_idle
+
+  - id: pin_1_success
+    then:
+      - script.execute: reader_show_success
+      - homeassistant.action:
+          action: cover.open_cover
+          data:
+            entity_id: ${bay1_ha_cover}
+      - delay: 3s
+      - script.execute: show_idle
+
+  - id: close_garage
+    then:
+      - if:
+          condition:
+            lambda: 'return id(bay1_state).state != "closed" || id(bay2_state).state != "closed";'
+          then:
+            - script.execute: reader_show_success
+            - homeassistant.action:
+                action: cover.close_cover
+                data:
+                  entity_id: ${bay1_ha_cover}
+            - homeassistant.action:
+                action: cover.close_cover
+                data:
+                  entity_id: ${bay2_ha_cover}
+            - delay: 3s
+            - script.execute: show_idle

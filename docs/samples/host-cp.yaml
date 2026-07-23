@@ -1,0 +1,168 @@
+# -----------------------------------------------------------------------------
+# Runs the osdp component as a native binary on your dev machine, talking to
+# a real reader over a USB-RS485 adapter -- no ESP32, no flashing.
+#
+# Setup:
+#   1. Wire the reader to a USB-RS485 adapter (A/B to the adapter's D+/D-,
+#      GND shared, PD address matched below).
+#   2. Find the adapter's device path and put it in `port:` below:
+#        macOS:  ls /dev/tty.usb*      (e.g. /dev/tty.usbserial-XXXXXXXX)
+#        Linux:  ls /dev/ttyUSB*       (e.g. /dev/ttyACM0)
+#   3. esphome run docs/samples/host-cp.yaml
+#
+# This config's fido_configuration block pulls in mbedtls; it must be
+# discoverable via pkg-config:
+#   macOS:            brew install mbedtls pkg-config
+#   Debian/Ubuntu:    apt install libmbedtls-dev pkg-config
+#
+# Also needs a secrets.yaml (gitignored) with bench_osdp_secure_channel_key
+# defined.
+# -----------------------------------------------------------------------------
+
+esphome:
+  name: osdp-host-cp
+
+host:
+
+external_components:
+  # docs/samples/ is two levels below the repo root -- ../../components,
+  # not ./components (that path only resolves when the YAML lives at the
+  # repo root, e.g. garage-keypad.yaml).
+  - source: ../../components
+
+# VERY_VERBOSE is what surfaces the raw TX/RX wire trace (osdp_component.cpp's
+# channel_recv/channel_send) and the per-APDU send/receive trace
+# (osdp_trs_engine.cpp) -- the default DEBUG level doesn't show ESP_LOGV.
+logger:
+
+uart:
+  id: rs485_uart
+  port: /dev/tty.usbserial-XXXXXXXX  # <-- replace with your adapter's device path
+  baud_rate: 38400
+
+osdp:
+  uart_id: rs485_uart
+  readers:
+    - id: bench_reader
+      address: 24
+      # Lower is more aggressive, not gentler -- it's split between normal-
+      # mode and transparent-mode dwell each cycle, so a too-low value
+      # starves ordinary prox reads (75ms measurably did on real hardware
+      # at 38400 baud). Stick with the default unless you have a specific
+      # reason not to.
+      scan_interval: 200ms
+
+      secure_channel:
+        key: !secret bench_osdp_secure_channel_key
+
+      tamper:
+        behavior: latch
+        on_tamper:
+          - logger.log: "Tamper detected!"
+
+      on_keypress:
+        - logger.log:
+            format: "Keypress: 0x%02X"
+            args: ["x"]
+
+      on_simple_card:
+        on_read:
+          - logger.log:
+              format: "Card: format=%u bits=%u first_byte=0x%02X"
+              args: ["format", "bits", "data.empty() ? 0 : data[0]"]
+
+      # Same dummy PIV config as kitchen-sink.yaml -- the authorized_certs/
+      # authorized_cas values are placeholders (won't match a real card), so
+      # this only exercises on_detect/on_read (relay-only up to on_read;
+      # on_success never fires against a real card, on_failure(NOT_AUTHORIZED)
+      # is expected once on_read has already proven the exchange itself works).
+      piv_configuration:
+        validation_options:
+          skip_temporal: true
+          skip_revocation: true
+          required_ekus:
+            - "2.16.840.1.101.3.6.8"  # cardAuth
+        certificate_slot: 9E
+        on_detect:
+          - logger.log: "PIV applet detected"
+        on_read:
+          - lambda: |-
+              char subject[160];
+              mbedtls_x509_dn_gets(subject, sizeof(subject), &cert->subject);
+              ESP_LOGI("piv", "PIV verified, subject: %s", subject);
+        authorized_certs:
+          - "0000000000000000000000000000000000000000000000000000000000000000":
+              on_success:
+                - logger.log: "Pinned PIV cert matched"
+        authorized_cas:
+          - "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0":
+              certificate_pem: |
+                -----BEGIN CERTIFICATE-----
+                MIIBrjCCAVOgAwIBAgIUKnfV1a5T6+2CBHB8RfLyvKw1bXcwCgYIKoZIzj0EAwIw
+                LDEQMA4GA1UECgwHZXhhbXBsZTEYMBYGA1UEAwwPU2FtcGxlIER1bW15IENBMB4X
+                DTI2MDcyMzAxNDYzMloXDTM2MDcyMDAxNDYzMlowLDEQMA4GA1UECgwHZXhhbXBs
+                ZTEYMBYGA1UEAwwPU2FtcGxlIER1bW15IENBMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+                AQcDQgAEjwAA8Mm6XCvAYNZEwfA+p435x6Bvi0bFDWvhcnEAscqFBs6cPkOX+KNO
+                LzJAJT7lTPnB47rgo32dwlrawKNbY6NTMFEwHQYDVR0OBBYEFJrO4nhAGB5y9wl3
+                Twis/asfi5Z4MB8GA1UdIwQYMBaAFJrO4nhAGB5y9wl3Twis/asfi5Z4MA8GA1Ud
+                EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAOi/k1XBNW/OiXKivVDKspOp
+                jlaDvTGdfqwG9b0VEYpUAiEAxetgnt3SPf/JwbHEj7NxfrYTBXlYtucbHibvFnlq
+                WAY=
+                -----END CERTIFICATE-----
+              on_success:
+                - logger.log: "PIV CA cert matched"
+        on_success:
+          - logger.log: "PIV authorized"
+        on_failure:
+          - logger.log:
+              format: "PIV not authorized (reason=%d)"
+              args: ["reason"]
+
+      # Placeholder FIDO handle -- won't match a real credential, so this
+      # only exercises on_detect/on_read (the global on_read fires on any
+      # completed assertion regardless of a handle match; on_success never
+      # fires here, on_failure(NOT_AUTHORIZED) is expected once on_read has
+      # already proven the exchange itself works).
+      fido_configuration:
+        relying_party: "access.example"
+        on_read:
+          - lambda: |-
+              ESP_LOGI("fido", "FIDO credential: %s",
+                       format_hex(assertion->credential_id).c_str());
+        handles:
+          - "0102030405060708":
+              public_key: |
+                -----BEGIN PUBLIC KEY-----
+                MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPrbMAQuCsi53ZTEhbAGpmTpVRXsq
+                3H4exAM0RSD1cmfTbaCoCnnvl7Y+uU1RLNMR+R3IO6Ozn1yw/iond9A31Q==
+                -----END PUBLIC KEY-----
+              on_success:
+                - logger.log: "Known FIDO handle matched"
+
+binary_sensor:
+  - platform: osdp
+    osdp_id: bench_reader
+    type: online
+    name: "Bench Reader Online"
+  - platform: osdp
+    osdp_id: bench_reader
+    type: secure_channel
+    name: "Bench Reader Secure Channel"
+  - platform: osdp
+    osdp_id: bench_reader
+    type: tamper
+    name: "Bench Reader Tamper"
+  - platform: osdp
+    osdp_id: bench_reader
+    type: power
+    name: "Bench Reader Power Fault"
+
+text_sensor:
+  - platform: osdp
+    osdp_id: bench_reader
+    type: firmware_version
+    name: "Bench Reader Firmware"
+  - platform: osdp
+    osdp_id: bench_reader
+    type: serial_number
+    name: "Bench Reader Serial"
