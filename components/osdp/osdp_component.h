@@ -38,7 +38,7 @@ class OSDPComponent : public Component {
   static int channel_recv(void *data, uint8_t *buf, int max_len);
   static int channel_send(void *data, uint8_t *buf, int len);
   static int cp_event_cb(void *arg, int pd, osdp_event *ev);
-  static void cp_command_completion_cb(void *arg, int pd, const osdp_cmd *cmd, osdp_completion_status status);
+  static void cp_command_completion_cb(void *arg, int pd, osdp_cmd *cmd, osdp_completion_status status);
   static void log_cb(int pd, int log_level, const char *msg, const char *file, unsigned long line);
 
   void handle_event_(int pd, osdp_event *ev);

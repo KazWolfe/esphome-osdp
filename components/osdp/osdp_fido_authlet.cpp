@@ -6,13 +6,11 @@
 
 #include <cstring>
 
-#include <mbedtls/md.h>
-#include <mbedtls/sha256.h>
-
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
 #include "cbor.h"
+#include "osdp_crypto_compat.h"
 #include "osdp_reader.h"
 
 namespace esphome {
@@ -45,6 +43,7 @@ void FidoAuthlet::add_handle(const std::vector<uint8_t> &credential_id, const ch
   FidoHandleEntry entry;
   entry.credential_id = credential_id;
   entry.on_read_trigger = on_read_trigger;
+  crypto_init();
   mbedtls_pk_init(&entry.pubkey);
   // mbedtls's PEM parser wants the buffer length to include the
   // NUL terminator.
@@ -207,7 +206,7 @@ void FidoAuthlet::authorize_and_dispatch_(TrsEngine &engine, FidoAssertion &asse
     std::vector<uint8_t> signed_data = assertion.authenticator_data;
     signed_data.insert(signed_data.end(), assertion.client_data_hash.begin(), assertion.client_data_hash.end());
     uint8_t digest[32];
-    mbedtls_sha256(signed_data.data(), signed_data.size(), digest, /*is224=*/0);
+    sha256(signed_data.data(), signed_data.size(), digest);
 
     int rc = mbedtls_pk_verify(&entry.pubkey, MBEDTLS_MD_SHA256, digest, sizeof(digest), assertion.signature.data(),
                                 assertion.signature.size());

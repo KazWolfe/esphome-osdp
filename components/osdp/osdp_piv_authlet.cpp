@@ -7,11 +7,10 @@
 #include <algorithm>
 #include <cstring>
 
-#include <mbedtls/sha256.h>
-
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
+#include "osdp_crypto_compat.h"
 #include "osdp_gzip.h"
 #include "osdp_reader.h"
 
@@ -77,6 +76,7 @@ void PivAuthlet::add_authorized_ca(const std::vector<uint8_t> &leaf_aki, const c
   entry.validation.skip_temporal = skip_temporal;
   entry.validation.required_ekus = required_ekus;
   entry.on_read_trigger = on_read_trigger;
+  crypto_init();
   mbedtls_x509_crt_init(&entry.ca_cert);
   int rc = mbedtls_x509_crt_parse(&entry.ca_cert, reinterpret_cast<const unsigned char *>(ca_cert_pem),
                                    strlen(ca_cert_pem) + 1);
@@ -189,6 +189,7 @@ void PivAuthlet::handle_cert_reply_(TrsEngine &engine, const ApduReply &reply) {
 
   if (this->working_cert_inited_)
     mbedtls_x509_crt_free(&this->working_cert_);
+  crypto_init();
   mbedtls_x509_crt_init(&this->working_cert_);
   this->working_cert_inited_ = true;
   if (mbedtls_x509_crt_parse_der(&this->working_cert_, cert_der, cert_len) != 0) {
@@ -201,32 +202,32 @@ void PivAuthlet::handle_cert_reply_(TrsEngine &engine, const ApduReply &reply) {
 }
 
 void PivAuthlet::start_genauth_(TrsEngine &engine) {
-  mbedtls_pk_type_t pk_type = mbedtls_pk_get_type(&this->working_cert_.pk);
+  PkKind kind = pk_kind(&this->working_cert_.pk);
   size_t bits = mbedtls_pk_get_bitlen(&this->working_cert_.pk);
   
   // Asymmetric algos from SP800-78-5.
-  if (pk_type == MBEDTLS_PK_ECKEY && bits == 256) {
+  if (kind == PkKind::EC && bits == 256) {
     this->algorithm_ref_ = 0x11;  // ECC256
     this->challenge_len_ = 32;
     this->challenge_md_ = MBEDTLS_MD_SHA256;
-  } else if (pk_type == MBEDTLS_PK_ECKEY && bits == 384) {
+  } else if (kind == PkKind::EC && bits == 384) {
     this->algorithm_ref_ = 0x14;  // ECC384
     this->challenge_len_ = 48;
     this->challenge_md_ = MBEDTLS_MD_SHA384;
-  } else if (pk_type == MBEDTLS_PK_RSA && bits == 1024) {
+  } else if (kind == PkKind::RSA && bits == 1024) {
     this->algorithm_ref_ = 0x06;  // RSA1024
     this->challenge_len_ = 32;
     this->challenge_md_ = MBEDTLS_MD_SHA256;
-  } else if (pk_type == MBEDTLS_PK_RSA && bits == 2048) {
+  } else if (kind == PkKind::RSA && bits == 2048) {
     this->algorithm_ref_ = 0x07;  // RSA2048
     this->challenge_len_ = 32;
     this->challenge_md_ = MBEDTLS_MD_SHA256;
-  } else if (pk_type == MBEDTLS_PK_RSA && bits == 3072) {
+  } else if (kind == PkKind::RSA && bits == 3072) {
     this->algorithm_ref_ = 0x05;  // RSA3072, SP800-78-5
     this->challenge_len_ = 32;
     this->challenge_md_ = MBEDTLS_MD_SHA256;
   } else {
-    ESP_LOGW(TAG, "PIV cert key unsupported: mbedtls pk_type=%d bits=%u", static_cast<int>(pk_type),
+    ESP_LOGW(TAG, "PIV cert key unsupported: mbedtls pk kind=%d bits=%u", static_cast<int>(kind),
               static_cast<unsigned>(bits));
 
     this->fail_(engine, PivFailureReason::KEY_UNSUPPORTED);
@@ -370,7 +371,7 @@ void PivAuthlet::authorize_and_dispatch_(TrsEngine &engine) {
   }
 
   uint8_t fingerprint[32];
-  mbedtls_sha256(cert->raw.p, cert->raw.len, fingerprint, /*is224=*/0);
+  sha256(cert->raw.p, cert->raw.len, fingerprint);
 
   for (auto &entry : this->authorized_certs_) {
     if (memcmp(fingerprint, entry.fingerprint.data(), 32) == 0) {

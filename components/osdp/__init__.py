@@ -1,7 +1,7 @@
 """OSDP control panel component.
 
 Implements the config surface documented in docs/greenfield/config-schema.md
-against the `trs_dev` branch of https://github.com/osdp-dev/libosdp (vendored
+against libosdp v4.0.1 or later (master) from https://github.com/osdp-dev/libosdp (vendored
 as a submodule at components/osdp/libosdp). See docs/greenfield/flows.md for
 the runtime behavior this is meant to produce and
 docs/greenfield/libosdp-question.md for why the C++ side is a thin
@@ -782,8 +782,13 @@ _LIBOSDP_SOURCES = [
     "src/osdp_piv.c",
     "src/osdp_bio.c",
     "src/osdp_metrics.c",
-    "src/crypto/mbedtls.c",
 ]
+
+# libosdp's mbedtls backend needs the legacy mbedtls/aes.h, which mbedTLS 4
+# (ESP-IDF 6 and later) removed. Those builds use libosdp's PSA backend instead.
+_LIBOSDP_CRYPTO_LEGACY = "src/crypto/mbedtls.c"
+_LIBOSDP_CRYPTO_PSA = "src/crypto/psa.c"
+_IDF_MBEDTLS4_MAJOR = 6
 
 _UTILS_SOURCES = [
     "utils/src/utils.c",
@@ -795,10 +800,25 @@ _UTILS_SOURCES = [
 ]
 
 _OSDP_CONFIG_H_IN = os.path.join(_LIBOSDP_DIR, "src", "osdp_config.h.in")
+_LIBOSDP_CMAKELISTS = os.path.join(_LIBOSDP_DIR, "CMakeLists.txt")
+
+
+def _libosdp_version() -> str:
+    # Same source of truth libosdp's own ESP-IDF component reads.
+    with open(_LIBOSDP_CMAKELISTS, encoding="utf-8") as f:
+        content = f.read()
+    version = re.search(r"^project\(libosdp VERSION (\d+\.\d+\.\d+)", content, re.MULTILINE)
+    prerelease = re.search(r'^set\(LIBOSDP_PRERELEASE "([^"]*)"', content, re.MULTILINE)
+    if not version:
+        raise cv.Invalid(f"Cannot find the libosdp version in {_LIBOSDP_CMAKELISTS}")
+    suffix = f"-{prerelease.group(1)}" if prerelease and prerelease.group(1) else ""
+    return version.group(1) + suffix
+
+
 _OSDP_CONFIG_H_SUBST = {
     "PROJECT_VERSION": "esphome-osdp",
     "PROJECT_NAME": "libosdp",
-    "GIT_BRANCH": "trs_dev",
+    "GIT_BRANCH": "master",
     "GIT_REV": "unknown",
     "GIT_TAG": "unknown",
     "GIT_DIFF": "",
@@ -813,7 +833,8 @@ def _render_osdp_config_h() -> str:
     # #ifndef/#define defaults, copied through unchanged.
     with open(_OSDP_CONFIG_H_IN, encoding="utf-8") as f:
         content = f.read()
-    for key, value in _OSDP_CONFIG_H_SUBST.items():
+    substitutions = dict(_OSDP_CONFIG_H_SUBST, LIBOSDP_VERSION_STR=_libosdp_version())
+    for key, value in substitutions.items():
         content = content.replace(f"@{key}@", value)
     return content
 
@@ -833,6 +854,12 @@ def _setup_libosdp_build(trs_needed: bool, piv_needed: bool):
         _setup_libosdp_build_esp_idf(trs_needed, piv_needed)
 
 
+def _idf_has_mbedtls4() -> bool:
+    from esphome.components import esp32
+
+    return esp32.idf_version().major >= _IDF_MBEDTLS4_MAJOR
+
+
 def _setup_libosdp_build_esp_idf(trs_needed: bool, piv_needed: bool):
     from esphome.components import esp32
 
@@ -840,6 +867,10 @@ def _setup_libosdp_build_esp_idf(trs_needed: bool, piv_needed: bool):
     # nowhere near the actual libosdp checkout, so a relative path from it
     # would resolve to the wrong tree entirely.
     sources = [os.path.join(_LIBOSDP_DIR, src) for src in _LIBOSDP_SOURCES + _UTILS_SOURCES]
+    if _idf_has_mbedtls4():
+        sources.append(os.path.join(_LIBOSDP_DIR, _LIBOSDP_CRYPTO_PSA))
+    else:
+        sources.append(os.path.join(_LIBOSDP_DIR, _LIBOSDP_CRYPTO_LEGACY))
     if trs_needed:
         sources.append(os.path.join(_LIBOSDP_DIR, "src", "osdp_trs.c"))
 
@@ -913,7 +944,7 @@ def _pkgconfig_mbedtls_flags() -> list[str]:
 
 
 def _setup_libosdp_build_host(trs_needed: bool, piv_needed: bool):
-    libosdp_sources = list(_LIBOSDP_SOURCES)
+    libosdp_sources = list(_LIBOSDP_SOURCES) + [_LIBOSDP_CRYPTO_LEGACY]
     if trs_needed:
         libosdp_sources.append("src/osdp_trs.c")
     _write_library_json(_LIBOSDP_DIR, "libosdp", libosdp_sources)

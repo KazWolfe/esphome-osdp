@@ -1,8 +1,10 @@
 #include "osdp_component.h"
 
+#include "esphome/core/alloc_helpers.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+
 
 namespace esphome {
 namespace osdp {
@@ -50,7 +52,7 @@ void OSDPComponent::log_cb(int pd, int log_level, const char *msg, const char *f
   }
 }
 
-void OSDPComponent::cp_command_completion_cb(void *arg, int pd, const osdp_cmd *cmd, osdp_completion_status status) {
+void OSDPComponent::cp_command_completion_cb(void *arg, int pd, osdp_cmd *cmd, osdp_completion_status status) {
   auto *self = static_cast<OSDPComponent *>(arg);
   self->handle_command_completion_(pd, cmd, status);
   // We only ever submit heap-allocated commands (see submit_command); this is
