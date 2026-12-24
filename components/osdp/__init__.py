@@ -1,8 +1,8 @@
 """OSDP control panel component.
 
 Implements the config surface documented in docs/greenfield/config-schema.md
-against libosdp v4.0.1 or later (master) from https://github.com/osdp-dev/libosdp (vendored
-as a submodule at components/osdp/libosdp). See docs/greenfield/flows.md for
+against libosdp (https://github.com/osdp-dev/libosdp, a pinned commit fetched at config
+time). See docs/greenfield/flows.md for
 the runtime behavior this is meant to produce and
 docs/greenfield/libosdp-question.md for why the C++ side is a thin
 event-driven adapter rather than a hand-rolled protocol stack.
@@ -756,20 +756,15 @@ async def osdp_display_text_to_code(config, action_id, template_arg, args):
 # ---------------------------------------------------------------------------
 # libosdp build glue
 #
-# ESPHome's own source copier does not recurse into nested C++ trees, and (on
-# current ESPHome/ESP-IDF) PlatformIO's `symlink://` library trick doesn't
-# apply either -- the ESP-IDF toolchain converts PlatformIO libraries into
-# managed ESP-IDF components and rejects local filesystem specs outright.
-# Instead, the libosdp + its vendored `utils` submodule are wrapped as a
-# single local ESP-IDF component whose CMakeLists.txt references the
-# submodule's sources by relative path, registered via
-# esp32.add_idf_component(path=...) -- see docs/greenfield/AGENT_NOTES.md for
-# the ESPHome-copier gotcha this works around.
+# ESP-IDF builds use libosdp's own ESP-IDF component. Host builds compile it
+# through PlatformIO's `symlink://` libraries, which need a generated
+# library.json (the upstream one is Arduino-oriented).
 # ---------------------------------------------------------------------------
 
-_COMPONENT_DIR = os.path.dirname(__file__)
-_LIBOSDP_DIR = os.path.join(_COMPONENT_DIR, "libosdp")
-_UTILS_DIR = os.path.join(_LIBOSDP_DIR, "utils")
+# ESPHome does not fetch git submodules for external components, so libosdp (and
+# its `utils` submodule) is cloned into ESPHome's cache at pinned commit instead.
+_LIBOSDP_URL = "https://github.com/osdp-dev/libosdp"
+_LIBOSDP_REF = "970ab26388f87930b05be769746068cd1902958d"  # v4.0.1 + 7 commits
 
 _LIBOSDP_SOURCES = [
     "src/osdp_common.c",
@@ -782,13 +777,8 @@ _LIBOSDP_SOURCES = [
     "src/osdp_piv.c",
     "src/osdp_bio.c",
     "src/osdp_metrics.c",
+    "src/crypto/mbedtls.c",
 ]
-
-# libosdp's mbedtls backend needs the legacy mbedtls/aes.h, which mbedTLS 4
-# (ESP-IDF 6 and later) removed. Those builds use libosdp's PSA backend instead.
-_LIBOSDP_CRYPTO_LEGACY = "src/crypto/mbedtls.c"
-_LIBOSDP_CRYPTO_PSA = "src/crypto/psa.c"
-_IDF_MBEDTLS4_MAJOR = 6
 
 _UTILS_SOURCES = [
     "utils/src/utils.c",
@@ -799,18 +789,17 @@ _UTILS_SOURCES = [
     "utils/src/logger.c",
 ]
 
-_OSDP_CONFIG_H_IN = os.path.join(_LIBOSDP_DIR, "src", "osdp_config.h.in")
-_LIBOSDP_CMAKELISTS = os.path.join(_LIBOSDP_DIR, "CMakeLists.txt")
 
 
-def _libosdp_version() -> str:
+def _libosdp_version(libosdp_dir: str) -> str:
     # Same source of truth libosdp's own ESP-IDF component reads.
-    with open(_LIBOSDP_CMAKELISTS, encoding="utf-8") as f:
+    cmakelists = os.path.join(libosdp_dir, "CMakeLists.txt")
+    with open(cmakelists, encoding="utf-8") as f:
         content = f.read()
     version = re.search(r"^project\(libosdp VERSION (\d+\.\d+\.\d+)", content, re.MULTILINE)
     prerelease = re.search(r'^set\(LIBOSDP_PRERELEASE "([^"]*)"', content, re.MULTILINE)
     if not version:
-        raise cv.Invalid(f"Cannot find the libosdp version in {_LIBOSDP_CMAKELISTS}")
+        raise cv.Invalid(f"Cannot find the libosdp version in {cmakelists}")
     suffix = f"-{prerelease.group(1)}" if prerelease and prerelease.group(1) else ""
     return version.group(1) + suffix
 
@@ -826,88 +815,52 @@ _OSDP_CONFIG_H_SUBST = {
 }
 
 
-def _render_osdp_config_h() -> str:
+def _render_osdp_config_h(libosdp_dir: str) -> str:
     # osdp_config.h is normally produced by CMake's configure_file() against
     # osdp_config.h.in; we're not running that CMake build, so reproduce the
     # substitution by hand. Everything past the @VAR@ header is plain
     # #ifndef/#define defaults, copied through unchanged.
-    with open(_OSDP_CONFIG_H_IN, encoding="utf-8") as f:
+    with open(os.path.join(libosdp_dir, "src", "osdp_config.h.in"), encoding="utf-8") as f:
         content = f.read()
-    substitutions = dict(_OSDP_CONFIG_H_SUBST, LIBOSDP_VERSION_STR=_libosdp_version())
+    substitutions = dict(_OSDP_CONFIG_H_SUBST, LIBOSDP_VERSION_STR=_libosdp_version(libosdp_dir))
     for key, value in substitutions.items():
         content = content.replace(f"@{key}@", value)
     return content
 
-_IDF_COMPONENT_NAME = "esphome_osdp_libosdp"
+def _fetch_libosdp() -> str:
+    from esphome import git
 
-
-def _cmake_list(items):
-    return "\n".join(f'        "{item}"' for item in items)
+    path, _ = git.clone_or_update(
+        url=_LIBOSDP_URL, ref=_LIBOSDP_REF, refresh=None, domain="osdp", init_submodules=True
+    )
+    return str(path)
 
 
 def _setup_libosdp_build(trs_needed: bool, piv_needed: bool):
     from esphome.const import PLATFORM_HOST
 
+    libosdp_dir = _fetch_libosdp()
     if CORE.target_platform == PLATFORM_HOST:
-        _setup_libosdp_build_host(trs_needed, piv_needed)
+        _setup_libosdp_build_host(libosdp_dir, trs_needed, piv_needed)
     else:
-        _setup_libosdp_build_esp_idf(trs_needed, piv_needed)
+        _setup_libosdp_build_esp_idf(libosdp_dir, piv_needed)
 
 
-def _idf_has_mbedtls4() -> bool:
+def _setup_libosdp_build_esp_idf(libosdp_dir: str, piv_needed: bool):
     from esphome.components import esp32
 
-    return esp32.idf_version().major >= _IDF_MBEDTLS4_MAJOR
+    # libosdp ships its own ESP-IDF component (Kconfig defaults, crypto backend
+    # choice, TRS and generated headers). Use it as is.
+    # ESP-IDF names a component after its directory, and ESPHome's git cache
+    # directories are hashes -- so register it under that name.
+    esp32.add_idf_component(name=os.path.basename(libosdp_dir), path=libosdp_dir)
+    # The static mode sizes every buffer for OSDP_PD_MAX readers and allows one
+    # CP context only. This component has several CP contexts (MULTI_CONF).
+    esp32.add_idf_sdkconfig_option("CONFIG_LIBOSDP_STATIC", False)
 
-
-def _setup_libosdp_build_esp_idf(trs_needed: bool, piv_needed: bool):
-    from esphome.components import esp32
-
-    # Absolute paths: the generated component lives under the build dir,
-    # nowhere near the actual libosdp checkout, so a relative path from it
-    # would resolve to the wrong tree entirely.
-    sources = [os.path.join(_LIBOSDP_DIR, src) for src in _LIBOSDP_SOURCES + _UTILS_SOURCES]
-    if _idf_has_mbedtls4():
-        sources.append(os.path.join(_LIBOSDP_DIR, _LIBOSDP_CRYPTO_PSA))
-    else:
-        sources.append(os.path.join(_LIBOSDP_DIR, _LIBOSDP_CRYPTO_LEGACY))
-    if trs_needed:
-        sources.append(os.path.join(_LIBOSDP_DIR, "src", "osdp_trs.c"))
-
-    defines = ["OPT_OSDP_USE_MBEDTLS=1", "OPT_BUILD_BARE_METAL=1"]
-    if trs_needed:
-        defines.append("OPT_BUILD_OSDP_TRS=1")
-
-    # osdp_gzip.cpp needs miniz.h for PIV cert decompression on ESP-IDF (that
-    # toolchain bundles miniz via esp_rom rather than real zlib -- see
-    # _setup_libosdp_build_host's -lz for the host-side equivalent); miniz.h
-    # isn't visible without explicitly requiring esp_rom's public headers.
-    requires = "mbedtls esp_rom" if piv_needed else "mbedtls"
-
-    cmakelists = f"""\
-# Generated by components/osdp/__init__.py -- do not edit by hand.
-idf_component_register(
-    SRCS
-{_cmake_list(sources)}
-    INCLUDE_DIRS
-{_cmake_list([os.path.join(_LIBOSDP_DIR, "include"), os.path.join(_UTILS_DIR, "include")])}
-        "generated"
-    REQUIRES {requires}
-)
-target_compile_definitions(${{COMPONENT_LIB}} PRIVATE
-{_cmake_list(defines)}
-)
-"""
-
-    component_dir = CORE.relative_build_path("components", _IDF_COMPONENT_NAME)
-    generated_dir = os.path.join(component_dir, "generated")
-    os.makedirs(generated_dir, exist_ok=True)
-    with open(os.path.join(component_dir, "CMakeLists.txt"), "w", encoding="utf-8") as f:
-        f.write(cmakelists)
-    with open(os.path.join(generated_dir, "osdp_config.h"), "w", encoding="utf-8") as f:
-        f.write(_render_osdp_config_h())
-
-    esp32.add_idf_component(name=_IDF_COMPONENT_NAME, path=str(component_dir))
+    if piv_needed:
+        # osdp_gzip.cpp needs miniz.h, which ESP-IDF bundles in esp_rom.
+        esp32.include_builtin_idf_component("esp_rom")
 
 
 def _write_library_json(directory: str, name: str, sources: list[str]):
@@ -943,25 +896,25 @@ def _pkgconfig_mbedtls_flags() -> list[str]:
     return result.stdout.split()
 
 
-def _setup_libosdp_build_host(trs_needed: bool, piv_needed: bool):
-    libosdp_sources = list(_LIBOSDP_SOURCES) + [_LIBOSDP_CRYPTO_LEGACY]
+def _setup_libosdp_build_host(libosdp_dir: str, trs_needed: bool, piv_needed: bool):
+    utils_dir = os.path.join(libosdp_dir, "utils")
+    libosdp_sources = list(_LIBOSDP_SOURCES)
     if trs_needed:
         libosdp_sources.append("src/osdp_trs.c")
-    _write_library_json(_LIBOSDP_DIR, "libosdp", libosdp_sources)
+    _write_library_json(libosdp_dir, "libosdp", libosdp_sources)
 
-    # _UTILS_SOURCES is stored relative to _LIBOSDP_DIR (for the ESP-IDF
-    # path's absolute-join); re-root it relative to _UTILS_DIR, which is
-    # this library.json's own directory.
+    # _UTILS_SOURCES is relative to the libosdp root; re-root it relative to
+    # utils_dir, which is this library.json's own directory.
     utils_sources = [s.removeprefix("utils/") for s in _UTILS_SOURCES]
-    _write_library_json(_UTILS_DIR, "libosdp_utils", utils_sources)
+    _write_library_json(utils_dir, "libosdp_utils", utils_sources)
 
-    cg.add_library("symlink://" + _LIBOSDP_DIR, None)
-    cg.add_library("symlink://" + _UTILS_DIR, None)
+    cg.add_library("symlink://" + libosdp_dir, None)
+    cg.add_library("symlink://" + utils_dir, None)
     # Belt-and-suspenders: PlatformIO's Library Dependency Finder doesn't
     # reliably cross-link two separate libraries' private headers (see
     # docs/greenfield/AGENT_NOTES.md) -- make libosdp's use of utils/*.h
     # explicit rather than relying on it being inferred.
-    cg.add_build_flag(f"-I{os.path.join(_UTILS_DIR, 'include')}")
+    cg.add_build_flag(f"-I{os.path.join(utils_dir, 'include')}")
 
     # Real preprocessor -D flags, not cg.add_define()'s esphome/core/
     # defines.h entries -- libosdp's plain C sources don't include that
@@ -982,5 +935,5 @@ def _setup_libosdp_build_host(trs_needed: bool, piv_needed: bool):
     config_dir = CORE.relative_build_path("osdp_generated")
     os.makedirs(config_dir, exist_ok=True)
     with open(os.path.join(config_dir, "osdp_config.h"), "w", encoding="utf-8") as f:
-        f.write(_render_osdp_config_h())
+        f.write(_render_osdp_config_h(libosdp_dir))
     cg.add_build_flag(f"-I{config_dir}")
